@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Motion workout booking system</title>
+    
+    <!-- Try to load Tailwind (Make it pretty) -->
+    <script src="https://cdn.tailwindcss.com"></script>
+
+    <!-- ROBUST INTERNAL STYLES (Backups in case Tailwind fails) -->
+    <style>
+        /* These styles run if the internet is slow or blocked */
+        body { font-family: system-ui, -apple-system, sans-serif; background-color: #f3f4f6; margin: 0; padding: 20px; }
+        
+        /* Utility Re-implements */
+        .hidden { display: none !important; }
+        .block { display: block; }
+        .flex { display: flex; }
+        .flex-col { flex-direction: column; }
+        .justify-between { justify-content: space-between; }
+        .items-center { align-items: center; }
+        .w-full { width: 100%; }
+        .h-full { height: 100%; }
+        .text-center { text-align: center; }
+        .mt-4 { margin-top: 1rem; }
+        .mb-4 { margin-bottom: 1rem; }
+        .p-4 { padding: 1rem; }
+        .p-6 { padding: 1.5rem; }
+        
+        /* Grid System */
+        .grid { display: grid; gap: 1rem; }
+        /* Default 1 col, overridden by JS for responsiveness */
+        
+        /* Modal / Overlay */
+        .fixed { position: fixed; }
+        .inset-0 { top: 0; right: 0; bottom: 0; left: 0; }
+        .z-40 { z-index: 40; }
+        .z-50 { z-index: 50; }
+        .bg-black { background-color: rgba(0,0,0,0.5); }
+        .bg-white { background-color: white; }
+        .top-1\/2 { top: 50%; }
+        .left-1\/2 { left: 50%; }
+        .-translate-x-1\/2 { transform: translate(-50%, -50%); }
+        
+        /* Components */
+        .container { max-width: 1100px; margin: 0 auto; }
+        .card { background: white; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }
+        .btn { padding: 8px 16px; border-radius: 6px; border: none; cursor: pointer; font-weight: bold; color: white; }
+        .btn-blue { background-color: #2563eb; }
+        .btn-green { background-color: #16a34a; }
+        .btn-red { background-color: #dc2626; }
+        .btn-gray { background-color: #9ca3af; color: #1f2937; }
+        
+        /* Inputs */
+        input, select { width: 100%; padding: 8px; margin-top: 4px; border: 1px solid #d1d5db; border-radius: 6px; box-sizing: border-box; }
+    </style>
+
+    <!-- Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { 
+            getAuth, 
+            signInAnonymously, 
+            signInWithCustomToken, 
+            onAuthStateChanged 
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { 
+            getFirestore, 
+            doc, 
+            getDoc, 
+            setDoc, 
+            updateDoc, 
+            collection, 
+            onSnapshot, 
+            writeBatch,
+            query,
+            getDocs,
+            setLogLevel
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // --- CONFIGURATION SECTION ---
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'gym-booking-default';
+        
+        // 1. Try System Config
+        let firebaseConfig = null;
+        try {
+            if (typeof __firebase_config !== 'undefined' && __firebase_config) {
+                firebaseConfig = JSON.parse(__firebase_config);
+            }
+        } catch (e) {}
+
+        // 2. MANUAL CONFIG (Use this if running locally)
+        if (!firebaseConfig) {
+            // **********************************************************
+            // [ACTION REQUIRED] PASTE YOUR FIREBASE CONFIG HERE:
+            // **********************************************************
+            firebaseConfig = {
+                apiKey: "AIzaSyD2Xx9NE9WxpTzzCgCjj5dbA5wrpHGND_w",
+                authDomain: "motionworkoutsystem.firebaseapp.com",
+                projectId: "motionworkoutsystem",
+                storageBucket: "motionworkoutsystem.firebasestorage.app",
+                messagingSenderId: "841964916152",
+                appId: "1:841964916152:web:55398f8880e740453ed34d"
+            };
+        }
+
+        let app, auth, db, currentUserId;
+        let appConfig = {};
+        let allSlots = [];
+        let isAdmin = false;
+        
+        // --- FIXED: Added missing variables here ---
+        let currentSlotIdToBook = null;
+        let currentSlotIdToCancel = null;
+
+        const configPath = `/artifacts/${appId}/public/data/config/main`;
+        const slotsCollectionPath = `/artifacts/${appId}/public/data/slots`;
+
+        // --- Initialization ---
+        async function initFirebase() {
+            try {
+                // Valid Config Check
+                if (!firebaseConfig || !firebaseConfig.projectId || firebaseConfig.projectId === "") {
+                    document.getElementById('loading-spinner').classList.add('hidden');
+                    document.getElementById('config-modal').classList.remove('hidden'); // Show Setup Modal
+                    document.getElementById('modal-overlay').classList.remove('hidden');
+                    return; 
+                }
+
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                setLogLevel('Silent'); 
+
+                onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        currentUserId = user.uid;
+                        listenToData();
+                    } else {
+                        currentUserId = null;
+                    }
+                });
+
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    await signInWithCustomToken(auth, __initial_auth_token);
+                } else {
+                    await signInAnonymously(auth);
+                }
+            } catch (error) {
+                console.error(error);
+                alert("Firebase Error: " + error.message);
+            }
+        }
+
+        function listenToData() {
+            // Config Listener
+            onSnapshot(doc(db, configPath), (snap) => {
+                appConfig = snap.exists() ? snap.data() : { totalSlots: 10, gridColumns: 4, bookingOpenTime: new Date().toISOString() };
+                renderApp();
+            });
+            // Slots Listener
+            onSnapshot(query(collection(db, slotsCollectionPath)), (snap) => {
+                allSlots = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => a.slotNumber - b.slotNumber);
+                renderApp();
+            });
+        }
+
+        function renderApp() {
+            if (!currentUserId) return;
+
+            document.getElementById('loading-spinner').classList.add('hidden');
+            document.getElementById('app-content').classList.remove('hidden');
+
+            // Admin Panel
+            const adminSection = document.getElementById('admin-section');
+            if (isAdmin) {
+                adminSection.classList.remove('hidden');
+                document.getElementById('total-slots').value = appConfig.totalSlots;
+                document.getElementById('grid-columns').value = appConfig.gridColumns;
+                document.getElementById('booking-open-time').value = appConfig.bookingOpenTime ? new Date(appConfig.bookingOpenTime).toISOString().slice(0, 16) : '';
+            } else {
+                adminSection.classList.add('hidden');
+            }
+
+            // Booking Status
+            const statusEl = document.getElementById('booking-status');
+            const isOpen = checkBookingOpen();
+            if (isOpen) {
+                statusEl.textContent = "Booking is NOW OPEN!";
+                statusEl.style.color = "#16a34a";
+            } else {
+                statusEl.textContent = `Booking opens at: ${new Date(appConfig.bookingOpenTime).toLocaleString()}`;
+                statusEl.style.color = "#dc2626";
+            }
+
+            // Render Grid
+            const grid = document.getElementById('slot-grid');
+            grid.innerHTML = '';
+            grid.style.gridTemplateColumns = `repeat(${appConfig.gridColumns}, 1fr)`;
+
+            const slots = allSlots.filter(s => s.slotNumber <= appConfig.totalSlots);
+            if (slots.length === 0) grid.innerHTML = '<p class="text-center w-full">No slots configured.</p>';
+
+            slots.forEach(slot => {
+                const el = document.createElement('div');
+                el.className = 'card p-4 flex flex-col justify-between';
+                el.style.border = slot.isBooked ? '1px solid #fca5a5' : '1px solid #86efac';
+                el.style.background = slot.isBooked ? '#fef2f2' : '#f0fdf4';
+
+                const btnClass = slot.isBooked 
+                    ? (slot.bookedById === currentUserId ? 'btn btn-red' : 'btn btn-gray') 
+                    : (isOpen ? 'btn btn-green' : 'btn btn-gray');
+                
+                const btnText = slot.isBooked
+                    ? (slot.bookedById === currentUserId ? 'Cancel Booking' : 'Booked')
+                    : (isOpen ? 'Book Now' : 'Closed');
+
+                const isDisabled = (!isOpen && !slot.isBooked) || (slot.isBooked && slot.bookedById !== currentUserId);
+
+                el.innerHTML = `
+                    <div>
+                        <div class="flex justify-between items-center">
+                            <h3 class="text-2xl font-bold" style="color:${slot.isBooked ? '#991b1b' : '#166534'}">${slot.position || 'Slot ' + slot.slotNumber}</h3>
+                            <span class="text-sm text-gray-500">#${slot.slotNumber}</span>
+                        </div>
+                        <p class="mt-2 font-semibold" style="color:${slot.isBooked ? '#dc2626' : '#16a34a'}">
+                            ${slot.isBooked ? 'Booked by: ' + slot.bookedBy : 'Available'}
+                        </p>
+                    </div>
+                    <button class="${btnClass} mt-4 w-full" 
+                        ${isDisabled ? 'disabled' : ''} 
+                        onclick="handleSlotClick('${slot.id}', ${slot.isBooked})">
+                        ${btnText}
+                    </button>
+                `;
+                grid.appendChild(el);
+            });
+        }
+
+        function checkBookingOpen() {
+            if (!appConfig.bookingOpenTime) return false;
+            return new Date() >= new Date(appConfig.bookingOpenTime);
+        }
+
+        // --- Actions ---
+        window.handleSlotClick = (id, isBooked) => {
+            if (isBooked) {
+                currentSlotIdToCancel = id;
+                showModal('cancel-modal');
+            } else {
+                currentSlotIdToBook = id;
+                showModal('book-modal');
+            }
+        };
+
+        window.handleAdminLogin = () => {
+            if (document.getElementById('admin-password').value === 'admin123') {
+                isAdmin = true;
+                hideModal('admin-modal');
+                document.getElementById('admin-password').value = '';
+                renderApp();
+            } else {
+                alert("Incorrect Password");
+            }
+        };
+
+        window.saveSettings = async () => {
+            const total = parseInt(document.getElementById('total-slots').value);
+            const cols = parseInt(document.getElementById('grid-columns').value);
+            const time = document.getElementById('booking-open-time').value;
+            
+            await setDoc(doc(db, configPath), { totalSlots: total, gridColumns: cols, bookingOpenTime: new Date(time).toISOString() });
+            
+            // Reset slots logic
+            const batch = writeBatch(db);
+            const oldSlots = await getDocs(collection(db, slotsCollectionPath));
+            oldSlots.forEach(d => batch.delete(d.ref));
+            
+            for (let i = 1; i <= total; i++) {
+                const row = Math.floor((i - 1) / cols);
+                const col = (i - 1) % cols;
+                const pos = `${String.fromCharCode(65 + row)}${col + 1}`;
+                
+                const ref = doc(collection(db, slotsCollectionPath));
+                batch.set(ref, { slotNumber: i, position: pos, isBooked: false, bookedBy: "", bookedById: "" });
+            }
+            await batch.commit();
+            alert("Settings Saved & Slots Reset!");
+        };
+
+        window.confirmBooking = async () => {
+            const name = document.getElementById('booker-name').value;
+            if (!name) return alert("Enter name");
+            
+            await updateDoc(doc(db, slotsCollectionPath, currentSlotIdToBook), {
+                isBooked: true, bookedBy: name, bookedById: currentUserId
+            });
+            hideModal('book-modal');
+            document.getElementById('booker-name').value = '';
+        };
+
+        window.confirmCancel = async () => {
+            await updateDoc(doc(db, slotsCollectionPath, currentSlotIdToCancel), {
+                isBooked: false, bookedBy: "", bookedById: ""
+            });
+            hideModal('cancel-modal');
+        };
+
+        // Modal Utils
+        window.showModal = (id) => {
+            document.getElementById(id).classList.remove('hidden');
+            document.getElementById('modal-overlay').classList.remove('hidden');
+        };
+        window.hideModal = (id) => {
+            document.getElementById(id).classList.add('hidden');
+            document.getElementById('modal-overlay').classList.add('hidden');
+        };
+
+        // Init
+        window.onload = initFirebase;
+    </script>
+</head>
+<body>
+
+    <div class="container">
+        <div class="flex justify-between items-center" style="margin-bottom: 20px;">
+            <h1 class="text-3xl font-bold">Motion workout booking system</h1>
+            <button class="btn btn-blue" onclick="showModal('admin-modal')">Admin Panel</button>
+        </div>
+
+        <div id="loading-spinner" class="text-center p-6">
+            <p>Loading System...</p>
+        </div>
+
+        <main id="app-content" class="hidden">
+            <!-- Admin Section -->
+            <div id="admin-section" class="card p-6 mb-4 hidden">
+                <h2 class="text-2xl font-bold mb-4">Admin Controls</h2>
+                <div class="grid" style="grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));">
+                    <div>
+                        <label>Total Slots</label>
+                        <input type="number" id="total-slots">
+                    </div>
+                    <div>
+                        <label>Columns</label>
+                        <select id="grid-columns">
+                            <option value="2">2 Columns</option>
+                            <option value="3">3 Columns</option>
+                            <option value="4">4 Columns</option>
+                            <option value="5">5 Columns</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label>Open Time</label>
+                        <input type="datetime-local" id="booking-open-time">
+                    </div>
+                    <div style="display:flex; align-items:flex-end;">
+                        <button class="btn btn-green w-full" onclick="saveSettings()">Save & Reset All Slots</button>
+                    </div>
+                </div>
+            </div>
+
+            <h2 id="booking-status" class="text-center text-2xl font-bold mb-4">Checking status...</h2>
+            
+            <div id="slot-grid" class="grid">
+                <!-- Slots injected here -->
+            </div>
+        </main>
+    </div>
+
+    <!-- Overlay -->
+    <div id="modal-overlay" class="fixed inset-0 bg-black hidden z-40" onclick="hideModal('admin-modal');hideModal('book-modal');hideModal('cancel-modal')"></div>
+
+    <!-- Setup Modal -->
+    <div id="config-modal" class="fixed top-1/2 left-1/2 -translate-x-1/2 bg-white p-6 rounded-lg z-50 hidden card" style="width: 90%; max-width: 500px; transform: translate(-50%, -50%);">
+        <h3 class="text-2xl font-bold" style="color:#dc2626">⚠️ Setup Required</h3>
+        <p class="mt-4">It looks like you are running this file locally.</p>
+        <p>Please open this file in a text editor and find <b>PASTE YOUR FIREBASE CONFIG HERE</b> to make it work.</p>
+    </div>
+
+    <!-- Admin Modal -->
+    <div id="admin-modal" class="fixed top-1/2 left-1/2 -translate-x-1/2 bg-white p-6 rounded-lg z-50 hidden card" style="width: 300px; transform: translate(-50%, -50%);">
+        <h3 class="font-bold text-xl mb-4">Admin Login</h3>
+        <input type="password" id="admin-password" placeholder="Password">
+        <div class="flex justify-between mt-4">
+            <button class="btn btn-gray" onclick="hideModal('admin-modal')">Cancel</button>
+            <button class="btn btn-blue" onclick="handleAdminLogin()">Login</button>
+        </div>
+    </div>
+
+    <!-- Book Modal -->
+    <div id="book-modal" class="fixed top-1/2 left-1/2 -translate-x-1/2 bg-white p-6 rounded-lg z-50 hidden card" style="width: 300px; transform: translate(-50%, -50%);">
+        <h3 class="font-bold text-xl mb-4">Book Slot</h3>
+        <label>Your Name</label>
+        <input type="text" id="booker-name">
+        <div class="flex justify-between mt-4">
+            <button class="btn btn-gray" onclick="hideModal('book-modal')">Cancel</button>
+            <button class="btn btn-green" onclick="confirmBooking()">Confirm</button>
+        </div>
+    </div>
+
+    <!-- Cancel Modal -->
+    <div id="cancel-modal" class="fixed top-1/2 left-1/2 -translate-x-1/2 bg-white p-6 rounded-lg z-50 hidden card" style="width: 300px; transform: translate(-50%, -50%);">
+        <h3 class="font-bold text-xl mb-4">Cancel Booking?</h3>
+        <div class="flex justify-between mt-4">
+            <button class="btn btn-gray" onclick="hideModal('cancel-modal')">Keep It</button>
+            <button class="btn btn-red" onclick="confirmCancel()">Yes, Cancel</button>
+        </div>
+    </div>
+
+</body>
+</html>
